@@ -1,0 +1,25 @@
+# Image-only override for instance-1. Pull the three first-party services
+# instead of building them. Use with:
+#   -f compose/instance-1/docker-compose.yml -f compose/instance-1.images.override.yml
+# Requires Docker Compose v2.20+ (the !reset tag).
+services:
+  units-api-1:
+    build: !reset null
+    image: ${UNITS_API_IMAGE:-ghcr.io/finternet-io/units/api:latest}
+    # Override the hardcoded base value with the freshly-generated registrar
+    # pubkey (printed by make-fixtures-bundle.sh). Override-merge wins.
+    environment:
+      REGISTRAR_PUBKEY: ${REGISTRAR_PUBKEY:?set REGISTRAR_PUBKEY in .env}
+    # newer minio:latest dropped curl, so its curl-based healthcheck never goes
+    # healthy though the server is up. Don't block units-api on minio health.
+    depends_on:
+      minio-1:
+        condition: service_started
+  token-engine-1:
+    build: !reset null
+    image: ${TOKEN_ENGINE_IMAGE:-ghcr.io/finternet-io/units-token-runtime/token-engine:latest}
+  workflows-1:
+    build: !reset null
+    image: ${WORKFLOWS_IMAGE:-ghcr.io/finternet-io/units-workflows:latest}
+    environment:
+      REGISTRAR_PUBKEY: ${REGISTRAR_PUBKEY:?set REGISTRAR_PUBKEY in .env}

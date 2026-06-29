@@ -1,0 +1,23 @@
+# Image-only override for the registry stack.
+# Use with: -f compose/registry/docker-compose.yml -f compose/registry.images.override.yml
+#
+# `build: !reset null` removes the build block inherited from the base file so
+# compose PULLS the image instead of compiling from source. Requires Docker
+# Compose v2.20+ (the !reset tag). Set the *_IMAGE env vars (or edit the
+# defaults) to the exact tags you pushed. registry/wpbe images do NOT exist in
+# GHCR yet — point these at whatever you built/pushed.
+services:
+  registry:
+    build: !reset null
+    image: ${REGISTRY_IMAGE:-ghcr.io/finternet-io/units-services/registry:latest}
+
+  # app profile only:
+  wpbe:
+    build: !reset null
+    image: ${WPBE_IMAGE:-ghcr.io/finternet-io/wpbe:latest}
+  app-server:
+    build: !reset null
+    image: ${APP_IMAGE:-ghcr.io/finternet-io/finternet-app/app:latest}
+  app-ui:
+    build: !reset null
+    image: ${APP_IMAGE:-ghcr.io/finternet-io/finternet-app/app:latest}

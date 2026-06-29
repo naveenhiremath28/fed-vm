@@ -1,0 +1,78 @@
+# finternet-app config overrides for the federation registry stack.
+#
+# Mounted at /app/config/overrides.yaml (deep-merged over config/defaults.yaml).
+# Hostnames are federation-net container names — the app is the SINGLE shared
+# app for the whole federation (one app, many units instances), so it lives in
+# the registry stack alongside the shared infra.
+#
+# Federation routing: proxy.targetUrlAccount is the v1 single-home default
+# (instance-1's units-api). The instance-target middleware overrides the
+# per-request target by resolving the authenticated account via the registry
+# (proxy.registryTargetUrl → GET /v1/names/:address → home_endpoints.api_url).
+
+server:
+  nodeEnv: 'production'
+
+# Federation feature flag (plan G14). Deep-merged over defaults.yaml
+# `features`, so the other flags (enableBasicAuth, enableGoogleSSO, …)
+# keep their defaults; this only flips federation ON for the test stack.
+# FEATURE_FLAGS in the browser = JSON.stringify(cfg.features) (next.config.ts).
+features:
+  enableBasicAuth: true
+  enableFederation: true
+
+# Test stack: disable reCAPTCHA so the login form submit isn't gated by
+# the widget (federation browser testing). Empty siteKey ⇒ the app skips
+# the ReCAPTCHA component entirely (LoginPage `siteKey` falsy path).
+recaptcha:
+  siteKey: ''
+  secretKey: ''
+
+# Shares the registry stack's postgres (postgres-registry, db/user/pass=units).
+database:
+  url: 'postgresql://units:units@postgres-registry:5432/units'
+
+proxy:
+  # v1 single-home default; federation per-account resolution layers on top.
+  targetUrlAccount: 'http://units-api-1:3000'
+  # Registry: both the target for `target: registry` allowlist entries AND
+  # the source the instance-target middleware resolves accounts against.
+  registryTargetUrl: 'http://registry:3000'
+
+api:
+  # Sent as X-Developer-Token to the registry (matches the registry stack's
+  # REGISTRY_DEV_TOKEN) and in the units-api request envelope context.
+  # NOTE: the proxy uses one api.developerToken for both units-api and the
+  # registry; if units-api requires a different dev token than the registry's
+  # `smoke-dev-token`, that single-token coupling must be addressed
+  # separately (same gap class as the task-18 envelope finding).
+  developerToken: 'smoke-dev-token'
+
+# NOTE: there is no shared Vault in the global stack anymore (Vault is
+# per-instance, internal). The app's PII-decrypt proxy route (forwardVault)
+# therefore has no target here and will fail cleanly if exercised. Federation-
+# correct behaviour (proxy PII-decrypt to the user's home instance Vault) is a
+# known gap — left unset deliberately rather than pointing at a dead host.
+
+oidc:
+  issuer: 'http://localhost:3002/oauth'
+  corsOrigins:
+    - 'http://localhost:3002'
+    - 'http://localhost:6000'
+
+frontend:
+  # Consumed server-side by Next.js's /api/* proxy running INSIDE the app-ui
+  # container — not by the browser. The browser only ever hits
+  # localhost:3002/api/* which Next.js then forwards here over federation-net.
+  # Must be a container-DNS name; localhost:6000 inside app-ui is its own
+  # loopback (ECONNREFUSED).
+  apiUrl: 'http://app-server:6000'
+
+# Wallet provider wiring. Default points the silence-labs-network provider at
+# the per-stack wpbe container on federation-net (port 8090). The BFF proxies
+# the browser passkey WS to /v1/registerPasskey on this URL and forwards
+# keygen/signgen REST calls to /v2/rest/*.
+wallet:
+  providerConfigs:
+    silence-labs-network:
+      backendUrl: 'http://wpbe:8090'

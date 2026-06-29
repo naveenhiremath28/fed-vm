@@ -1,0 +1,310 @@
+# Instance 1 stack — a complete sovereign units instance (namespace a.local).
+# alice lives here. Depends on the registry stack being up first so that
+# units-api-1's REGISTRY_BASE_URL resolves and Vault/Keycloak/MinIO are
+# reachable on `federation-net`.
+#
+# Includes its own bootstrap one-shot which applies DDL + migrations + NFH-T
+# token program/class to postgres-1. The CLI's "Bootstrap DB on instance 1"
+# scenario can re-run this on demand.
+
+name: units-fed-instance-1
+
+x-api-base: &api-base
+  build:
+    context: ../../fixtures/units-api
+    dockerfile: Dockerfile
+  restart: unless-stopped
+
+x-workflows-base: &workflows-base
+  build:
+    context: ../../fixtures/units-workflows
+    dockerfile: Dockerfile
+  restart: unless-stopped
+
+x-engine-base: &engine-base
+  build:
+    context: ../../fixtures/units-token-runtime
+    dockerfile: tokenEngine/Dockerfile
+  restart: unless-stopped
+
+services:
+  postgres-1:
+    image: postgres:17-alpine
+    container_name: postgres-1
+    environment:
+      POSTGRES_DB: units
+      POSTGRES_USER: units
+      POSTGRES_PASSWORD: units
+    ports: ["5432:5432"]
+    networks: [federation-net]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U units -d units"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  kafka-1:
+    image: apache/kafka:3.7.1
+    container_name: kafka-1
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-1:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-1:9093
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      CLUSTER_ID: "5L6g3nShT-eMCtK--X86sw"
+    ports: ["9092:9092"]
+    networks: [federation-net]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  kafka-init-1:
+    image: apache/kafka:3.7.1
+    container_name: kafka-init-1
+    depends_on:
+      kafka-1: { condition: service_healthy }
+    networks: [federation-net]
+    entrypoint: ["/bin/sh", "-c"]
+    command: |
+      "
+      /opt/kafka/bin/kafka-topics.sh --create --if-not-exists --topic units.token.operations     --bootstrap-server kafka-1:9092 --partitions 4 --replication-factor 1 &&
+      /opt/kafka/bin/kafka-topics.sh --create --if-not-exists --topic units.token.operations.dlq --bootstrap-server kafka-1:9092 --partitions 1 --replication-factor 1 &&
+      /opt/kafka/bin/kafka-topics.sh --create --if-not-exists --topic units.token.events         --bootstrap-server kafka-1:9092 --partitions 4 --replication-factor 1 &&
+      /opt/kafka/bin/kafka-topics.sh --list --bootstrap-server kafka-1:9092
+      "
+    restart: "no"
+
+  restate-1:
+    # Docker Hub form (was docker.restate.dev/... which intermittently times
+    # out from some networks). Same digest, same version. `units-api`'s
+    # standalone compose also uses the docker.io path.
+    image: restatedev/restate:1.4
+    container_name: restate-1
+    ports: ["8082:8080", "9070:9070"]
+    networks: [federation-net]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:9070/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  bootstrap-1:
+    image: postgres:17-alpine
+    container_name: bootstrap-1
+    depends_on:
+      postgres-1: { condition: service_healthy }
+    environment:
+      PGURL: postgres://units:units@postgres-1:5432/units
+      INSTANCE_NAMESPACE: a.local
+    volumes:
+      - ../bootstrap-instance.sh:/bootstrap-instance.sh:ro
+      - ../../fixtures/units-api/specs/db:/ddl-api:ro
+      - ../../fixtures/units-api/specs/db/migrations:/migrations-api:ro
+      - ../../fixtures/units-api/scripts/seed:/seed-api:ro
+      - ../../fixtures/units-token-runtime/tokenEngine/migrations:/migrations-engine:ro
+      - ../../fixtures/units-workflows/packages/workflow-db/prisma/migrations:/migrations-prisma:ro
+    networks: [federation-net]
+    entrypoint: ["sh", "/bootstrap-instance.sh"]
+    restart: "no"
+
+  # ── Per-instance identity / secret / storage (sovereign, internal) ─────
+  # Prod shape: this instance runs its OWN Vault/Keycloak/MinIO — it does NOT
+  # share the global stack's. (OTP/notification is the exception: it moved to
+  # the registry stack in ADR-007 and is shared — see http://otp-service:4000.)
+  # Host ports ARE forwarded here for local dev/debug access on the VM
+  # (instance-1 = base, instance-2 = +1); inter-service comms still use
+  # container names on federation-net, so the host ports are purely a
+  # convenience and don't change the topology. Keycloak is sovereign per
+  # instance: a user registered on a.local does NOT exist on b.local — that is
+  # the federation model (each instance is its own auth/KYC authority), not a
+  # bug. The OTP signing key (now on the registry's otp-service) is the smoke
+  # fixture key; production would use a KMS-backed key.
+  vault-1:
+    image: hashicorp/vault:1.17
+    container_name: vault-1
+    cap_add: [IPC_LOCK]
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: dev-token
+      VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+    ports: ["8200:8200"]
+    networks: [federation-net]
+    healthcheck:
+      test: ["CMD-SHELL", "VAULT_ADDR=http://127.0.0.1:8200 vault status"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  vault-init-1:
+    image: hashicorp/vault:1.17
+    container_name: vault-init-1
+    depends_on:
+      vault-1: { condition: service_healthy }
+    environment:
+      VAULT_ADDR: http://vault-1:8200
+      VAULT_TOKEN: dev-token
+    networks: [federation-net]
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        vault secrets enable -path=transit transit 2>&1 | grep -v 'already' || true
+        vault write -f transit/keys/units-encryption-master 2>&1 | head -5 || true
+        echo '[vault-init-1] done'
+    restart: "no"
+
+  keycloak-1:
+    image: quay.io/keycloak/keycloak:26.4.1
+    container_name: keycloak-1
+    # --features=token-exchange enables legacy (V1) token exchange, which
+    # supports the `requested_subject` impersonation param that units-api's
+    # LoginByTokenExchange uses. KC 26's GA "standard token exchange" (V2)
+    # does NOT support requested_subject, so without this every
+    # OTP/post-signup -> Keycloak session exchange 400s.
+    command: ["start-dev", "--import-realm", "--features=token-exchange"]
+    environment:
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: admin
+    volumes:
+      - ../../fixtures/units-automation/tests/smoke/keycloak-realm.json:/opt/keycloak/data/import/finternet-realm.json:ro
+    ports: ["8090:8080"]
+    networks: [federation-net]
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/localhost/8080 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  minio-1:
+    image: minio/minio:latest
+    container_name: minio-1
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports: ["9000:9000", "9010:9001"]
+    networks: [federation-net]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # NOTE: otp-service moved to the registry stack (ADR-007). This instance no
+  # longer runs its own notification service — units-api/workflows reach the
+  # shared one at http://otp-service:4000 over federation-net.
+
+  units-api-1:
+    <<: *api-base
+    container_name: units-api-1
+    depends_on:
+      postgres-1:    { condition: service_healthy }
+      kafka-1:       { condition: service_healthy }
+      kafka-init-1:  { condition: service_completed_successfully }
+      bootstrap-1:   { condition: service_completed_successfully }
+      vault-1:       { condition: service_healthy }
+      vault-init-1:  { condition: service_completed_successfully }
+      keycloak-1:    { condition: service_healthy }
+      minio-1:       { condition: service_healthy }
+    ports: ["3000:3000"]
+    networks: [federation-net]
+    environment:
+      LOCAL_INSTANCE_NAMESPACE: a.local
+      SIGNUP_PENDING_TTL: 15m
+      FAILURE_INJECTION_ADDRESS_PREFIX: ""
+      REGISTRY_BASE_URL: http://registry:3000
+      REGISTRY_ADMIN_URL: http://registry:3001
+      REGISTRY_ADMIN_TOKEN: smoke-admin-token
+      REGISTRY_DEV_TOKEN: smoke-dev-token
+      REGISTRAR_PUBKEY: DKmiQJuc+FEXpL4R/dGlValFpXXt6AxrgDv0xQqUYXc=
+      REGISTRAR_KEY_ID: registrar-key-1
+      REGISTRAR_NAMESPACE: registrar.finternet.lab
+      PUBLIC_API_URL: http://units-api-1:3000
+      PUBLIC_ULIP_URL: http://units-api-1:3000
+      FEATURE_FEDERATION_ENABLED: "true"
+      ULIP_REQUIRE_SIGNATURES: "true"
+      ULIP_SIGNING_PRIVATE_KEY: 64QTW0OJO3u9QCcyODFGsgKXBcqM62cGlOKm+u30ZqQ=
+      ULIP_SIGNING_KEY_ID: ed25519-key-1
+      APP_CONFIG: '{"APP_HOST":"0.0.0.0","APP_PORT":3000,"APP_ENV":"smoke","APP_SERVICE_NAME":"units-api-1","APP_SERVICE_VERSION":"0.0.0","OTP_SERVICE_URL":"http://otp-service:4000","CACHE_TTL":300}'
+      FEATURE_FLAGS: '{"enableDevTokenVerification":false,"enableSignatureVerification":false,"enableFederation":true}'
+      KAFKA_CONFIG: '{"brokers":"kafka-1:9092","topic":"units.token.operations"}'
+      AUTH_PROVIDER: keycloak
+      AUTH_CONFIG: '{"url":"http://keycloak-1:8080","realm":"finternet","clientId":"units","clientSecret":"smoke","adminUser":"admin","adminPassword":"admin","sessionCacheTTL":30}'
+      DB_PROVIDER: postgresql
+      DB_CONFIG: '{"host":"postgres-1","port":5432,"user":"units","password":"units","database":"units","logLevel":"info"}'
+      STORAGE_PROVIDER: minio
+      STORAGE_CONFIG: '{"url":"minio-1:9000","accessKey":"minioadmin","secretKey":"minioadmin","bucket":"units-storage","useSSL":false}'
+      CRYPTO_PROVIDER: vault
+      CRYPTO_CONFIG: '{"address":"http://vault-1:8200","authMethod":"token","token":"dev-token","transitMount":"transit","encryptionKeyName":"units-encryption-master"}'
+      DID_DOC_BUCKET_NAME: finternet-did-documents
+      DID_WEB_DOMAIN: a.local
+      RESTATE_INGRESS_URL: http://restate-1:8080
+      OTP_JWT_PUBLIC_KEY: "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA6PCrI12L/C4ytFugiG9n\nM8avo5a21+LfR0c0iuPi5NUK4v/6ZzvMm03DAVgvvr6VNv8PDGk0f2mF1emAU2oR\n04US6vfI0a7I8lCl5B6h/wfeAeFNi3jOIz+apgKhm9T+1uHu3L8bwRxUkfwEmQaL\n8egbwCOVBCba0YOWdgDU7dGRzbAUnAQbTDbj6zMkR1r6QWyBlOZyCLtg/r3pVS2I\nJC0yyg2ODOj5vhg2Ls0E5xUkc5jnR4Sir26mhOsdHVJ1gGKGuOarMX9KMReMa3TY\nE68bkdEyYeh8dmJZg+d0YX3/K0UZJmX2qLOPTToq5/f4VWcHco0gouF4NTF/+s1j\ncwIDAQAB\n-----END PUBLIC KEY-----\n"
+      LOG_LEVEL: info
+
+  token-engine-1:
+    <<: *engine-base
+    container_name: token-engine-1
+    depends_on:
+      postgres-1:    { condition: service_healthy }
+      kafka-1:       { condition: service_healthy }
+      kafka-init-1:  { condition: service_completed_successfully }
+      bootstrap-1:   { condition: service_completed_successfully }
+    ports: ["8060:8080"]
+    networks: [federation-net]
+    environment:
+      SERVICE_NAME: units-token-engine-1
+      DATABASE_CONFIG: '{"url":"postgres://units:units@postgres-1:5432/units","maxConnections":10}'
+      KAFKA_CONFIG: '{"brokers":"kafka-1:9092","topic":"units.token.operations","consumerGroup":"token-engine-1","dlqTopic":"units.token.operations.dlq","dlqEnabled":true,"auditTopic":"units.token.events","auditEnabled":false}'
+      RUST_LOG: info
+      OTEL_TRACES_EXPORTER: none
+      OTEL_LOGS_EXPORTER: none
+      OTEL_METRICS_EXPORTER: none
+      HEALTH_PORT: 8080
+      LOCAL_INSTANCE_NAMESPACE: a.local
+      ULIP_SIGNING_PRIVATE_KEY: 64QTW0OJO3u9QCcyODFGsgKXBcqM62cGlOKm+u30ZqQ=
+      ULIP_SIGNING_KEY_ID: ed25519-key-1
+
+  workflows-1:
+    <<: *workflows-base
+    container_name: workflows-1
+    depends_on:
+      postgres-1:  { condition: service_healthy }
+      restate-1:   { condition: service_healthy }
+      units-api-1: { condition: service_started }
+    ports: ["9080:9080"]
+    networks: [federation-net]
+    environment:
+      WORKFLOW_NAME: gateway
+      PORT: 9080
+      DATABASE_URL: postgres://units:units@postgres-1:5432/units
+      WORKFLOW_API_URL: http://units-api-1:3000
+      ULIP_BASE_URL: http://units-api-1:3000
+      OTP_SERVICE_URL: http://otp-service:4000
+      LOCAL_INSTANCE_NAMESPACE: a.local
+      REGISTRY_BASE_URL: http://registry:3000
+      REGISTRY_DEV_TOKEN: smoke-dev-token
+      REGISTRAR_PUBKEY: DKmiQJuc+FEXpL4R/dGlValFpXXt6AxrgDv0xQqUYXc=
+      REGISTRAR_KEY_ID: registrar-key-1
+      DEVELOPER_TOKEN: dev-smoke-token
+      RESTATE_ADMIN_URL: http://restate-1:9070
+      SELF_DEPLOYMENT_URI: http://workflows-1:9080
+      RETRY_MAX_ATTEMPTS: "3"
+      RETRY_INITIAL_BACKOFF_MS: "200"
+      RETRY_MAX_BACKOFF_MS: "1000"
+      RETRY_MAX_DURATION_MS: "30000"
+      ULIP_SIGNING_PRIVATE_KEY: 64QTW0OJO3u9QCcyODFGsgKXBcqM62cGlOKm+u30ZqQ=
+      ULIP_SIGNING_KEY_ID: ed25519-key-1
+
+networks:
+  federation-net:
+    name: federation-net
+    external: true

@@ -1,0 +1,203 @@
+# Global stack — the central registry + the single shared finternet-app ONLY.
+#
+# Prod shape: identity/secret/storage infra (Vault, Keycloak, MinIO) is
+# NOT here — each units instance runs its own, self-contained, in its own
+# compose file. The notification/OTP service is the EXCEPTION: as of ADR-007
+# it lives here at the registry level (OTP verification + JWT issuance happen
+# globally, before routing to any instance). Instance stacks attach to
+# `federation-net` to resolve `REGISTRY_BASE_URL` / `REGISTRAR_PUBKEY` and to
+# reach `otp-service:4000`. Bring this stack up FIRST so instances can
+# register/resolve and authenticate.
+
+name: units-fed-registry
+
+services:
+  postgres-registry:
+    image: postgres:17-alpine
+    container_name: postgres-registry
+    # Shared by the registry service AND the finternet-app (one postgres for
+    # the registry stack). Standardised to units/units/units to match
+    # postgres-1/postgres-2 in the instance stacks. Init runs registry
+    # migrations (001/002) then the app's aux tables (010+) into the same
+    # `units` DB — verified no table-name collisions; the app's primary
+    # schema is Prisma-managed at runtime.
+    environment:
+      POSTGRES_DB: units
+      POSTGRES_USER: units
+      POSTGRES_PASSWORD: units
+    ports: ["5434:5432"]
+    volumes:
+      - ../../fixtures/units-services/registry/specs/db/migrations/001_initial.sql:/docker-entrypoint-initdb.d/001_initial.sql:ro
+      - ../../fixtures/units-services/registry/specs/db/migrations/002_user_public_key.sql:/docker-entrypoint-initdb.d/002_user_public_key.sql:ro
+      - ../../fixtures/units-services/registry/specs/db/migrations/003_contact_methods.sql:/docker-entrypoint-initdb.d/003_contact_methods.sql:ro
+      - ../../fixtures/units-services/registry/specs/db/migrations/004_instance_issuer_url.sql:/docker-entrypoint-initdb.d/004_instance_issuer_url.sql:ro
+      - ../../fixtures/units-services/registry/specs/db/migrations/005_instance_keys.sql:/docker-entrypoint-initdb.d/005_instance_keys.sql:ro
+      - ../../fixtures/units-services/registry/specs/db/migrations/006_name_status_reservation.sql:/docker-entrypoint-initdb.d/006_name_status_reservation.sql:ro
+      - ../../fixtures/units-services/registry/specs/db/migrations/007_developer_credentials.sql:/docker-entrypoint-initdb.d/007_developer_credentials.sql:ro
+      - ../../fixtures/units-services/registry/specs/db/migrations/008_rate_limits.sql:/docker-entrypoint-initdb.d/008_rate_limits.sql:ro
+      - ../../fixtures/finternet-app/manifests/specs/db/credentials.sql:/docker-entrypoint-initdb.d/010_app_credentials.sql:ro
+      - ../../fixtures/finternet-app/manifests/specs/db/oidc.sql:/docker-entrypoint-initdb.d/011_app_oidc.sql:ro
+      - ../../fixtures/finternet-app/manifests/specs/db/passkeys.sql:/docker-entrypoint-initdb.d/012_app_passkeys.sql:ro
+      - ../../fixtures/finternet-app/manifests/specs/db/wallet_links.sql:/docker-entrypoint-initdb.d/013_app_wallet_links.sql:ro
+      - ../../fixtures/finternet-app/manifests/scripts/seed/01-integration-providers.sql:/docker-entrypoint-initdb.d/020_app_seed_integration_providers.sql:ro
+    networks: [federation-net]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U units -d units"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  registry:
+    build:
+      context: ../../fixtures/units-services/registry
+      dockerfile: Dockerfile
+    container_name: registry
+    depends_on:
+      postgres-registry: { condition: service_healthy }
+    ports: ["3100:3000", "3101:3001"]
+    volumes:
+      - ../../fixtures/units-automation/tests/smoke/registry-keys:/etc/registry/keys:ro
+    networks: [federation-net]
+    environment:
+      APP_CONFIG: '{"APP_HOST":"0.0.0.0","APP_PORT":3000,"APP_ENV":"smoke","APP_SERVICE_NAME":"units-registry"}'
+      ADMIN_PORT: "3001"
+      METRICS_PORT: "9090"
+      DB_PROVIDER: postgres
+      DB_CONFIG: '{"host":"postgres-registry","port":5432,"user":"units","password":"units","database":"units","sslMode":"disable"}'
+      REGISTRY_PUBLISHER: noop
+      REGISTRAR_NAMESPACE: registrar.finternet.lab
+      REGISTRAR_SIGNING_KEY_FILE: /etc/registry/keys/registrar.ed25519
+      REGISTRAR_KEY_ID: registrar-key-1
+      REGISTRY_ALLOW_DEV_KEY: "false"
+      REGISTRY_DEV_TOKEN: smoke-dev-token
+      REGISTRY_ADMIN_TOKEN: smoke-admin-token
+      REGISTRY_ALLOW_TOFU_BOOTSTRAP: "true"
+      LOG_LEVEL: info
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # ── notification service (OTP + JWT issuance, registry-level) ───────────
+  # ADR-007: the notification service moved from per-instance to the registry
+  # stack. OTP verification + JWT issuance now happen at the global level so
+  # user identity is verified before routing to any instance. Instances reach
+  # it over federation-net at http://otp-service:4000 (see OTP_SERVICE_URL in
+  # the instance stacks); JWTs carry iss="registry" and are verified by each
+  # units-api via OTP_JWT_PUBLIC_KEY. Uses the prebuilt image — same tag the
+  # instances used before the move.
+  otp-service:
+    image: ${OTP_SERVICE_IMAGE:-ghcr.io/finternet-io/units-services/notification-service:latest}
+    container_name: otp-service
+    networks: [federation-net]
+    ports: ["4000:4000"]
+    environment:
+      PORT: "4000"
+      MOCK_OTP_ENABLED: "true"
+      TWILIO_ENABLED: "false"
+      EMAIL_NOTIFICATION_ENABLED: "false"
+      OTP_EMAIL_OVERRIDE_ENABLED: "false"
+      JWT_ISSUER: "registry"
+      # The notification service defaults to EdDSA (ADR-008), but the JWT_PRIVATE_KEY
+      # here is RSA and units-api's OTP-JWT verifier is RS256-only (with the matching
+      # RSA public key in OTP_JWT_PUBLIC_KEY). Pin RS256 so signer + verifier agree.
+      JWT_ALGORITHM: "RS256"
+      JWT_EXPIRY_SECONDS: "3600"
+      JWT_PRIVATE_KEY: "-----BEGIN PRIVATE KEY-----\nMIIEvwIBADANBgkqhkiG9w0BAQEFAASCBKkwggSlAgEAAoIBAQDo8KsjXYv8LjK0\nW6CIb2czxq+jlrbX4t9HRzSK4+Lk1Qri//pnO8ybTcMBWC++vpU2/w8MaTR/aYXV\n6YBTahHThRLq98jRrsjyUKXkHqH/B94B4U2LeM4jP5qmAqGb1P7W4e7cvxvBHFSR\n/ASZBovx6BvAI5UEJtrRg5Z2ANTt0ZHNsBScBBtMNuPrMyRHWvpBbIGU5nIIu2D+\nvelVLYgkLTLKDY4M6Pm+GDYuzQTnFSRzmOdHhKKvbqaE6x0dUnWAYoa45qsxf0ox\nF4xrdNgTrxuR0TJh6Hx2YlmD53Rhff8rRRkmZfaos49NOirn9/hVZwdyjSCi4Xg1\nMX/6zWNzAgMBAAECggEAW2gdb+pEhTfHs9iEvSUiFUIxJ/t7Umn3fevmJV5Zabxj\n4kHai+n+Vy8Dh6KIUcxNl2AtEoyyChFpcFCJh7IGvr7odoW3KvjwZ43YGxUeMopu\nxsQXftRv54sM73n22sSRH9dWuQ7RIE0yrnp7f2T/Q3T2dsY/snpgwXhmcXXQGGW1\nkn/jsa6rJqq4BtNePzQV/r+o6y+ZMEdvcWM75qk9z4ppPgjLiUS8Oq3IXDlpK89K\nbmgyRDIn/fEmbv4LUu8Sy+mV8YTLR+8RX6K1IKD8MQKYYU43IjQZzEMrnqWuNIqk\nFZ3FdExbdSm7F8gswTqY5TTqbwnNXT5OTbxnf90gCQKBgQD8u9liXOol0x1z0ff4\nepkxe8KS4AweXXvX+sG2AJIipAFdv7oxZdt6QWg6ZXkPlS08J5bDbtkAveeD58TO\n72UP5tNvAM7XeAyA6H0SO4eR6QO+azRtccJSxSRKxBSaZHTAAPFJVkFYCHMs1aMS\nmlCxm4yCyltvKS0whPR38MnojQKBgQDr81VdjEFSFh9+Rz8zsrFY71Y350mD0fHx\nT4h5/RXpbg1Dmb/worW5Y2ci1oADUuB4EBiNBZItU1HLlIjDIpXPU6eVCQu0Vy8a\nPx2woo/SrzxT0w7sVXa0airleESGAo/5h/DkpatG0nM/5mauSzYIV9LRJduAzrBp\niIhlBX97/wKBgQC4NdNEtqST3UTiXnB3VCTExIgVtegfWdQioEsA9XmOdivowQ5d\nYviOK45kwgFzMjA+YDyrReg1ejV9FzmD+0mWRZBmoBgjRQUYEFzZJTqzRzvLVyhn\nfTs+SSMiu7ior//I0ucLpSsLl10bmLu7m26lhdLsocHzS/f8HWxy37bLIQKBgQCd\n2ZjOkLpSdEJ1dKyvpWhIGzYPCEiCS74UtiSTl+FE3T86bm2eSvxQHlQtVlsl3hgV\nuo7yKTv13rvl+mTURxr6LPj8F6Ug7QKyCG+Qb/DP/jPZ0GU3bqWPZUd1ZNRS4vv2\n8B8UmFDRfJFlunoPOHnZcweyrCUBM0WKFLFLBDaZeQKBgQDQr2wVXokutrabQnbH\nwWwxotxGorT2CnbrfBqlHuPVS9eLZMS9BJeNfbLlCGK/eAX/WthyW1R0sFQY8aHU\n8UTE+pl9EOVJSx2f5+3zh4lxORBuxTjfOiX91gfXpQhC2Mn1EPnMNvBB1IZNInxK\nXaz+TtKKj2bNAhdyoNbwh/M8PA==\n-----END PRIVATE KEY-----\n"
+    restart: unless-stopped
+
+  # ── wpbe (Silence Labs Wallet Provider Backend) ─────────────────────────
+  # Stateless proxy from the BFF (app-server) to the Silence Labs Signing
+  # Network. One container for the whole federation, mirroring the single-
+  # shared-app/single-shared-passkey-table architecture (no per-instance
+  # split since the BFF + user_passkeys/user_mpc_keys live in postgres-registry).
+  #
+  # Build is now self-contained — the Kellnr registry token lives in
+  # ../../fixtures/wpbe-silentlabs/token and is fed in via the kellnr_token
+  # BuildKit secret declared below. No SSH agent, no env vars:
+  #   docker compose -f compose/registry/docker-compose.yml \
+  #     -p units-fed-registry build wpbe
+  #
+  # DEV-ONLY: API_KEY and WPBE_PRIVATE_KEY are the shared sandbox values
+  # from wpbe-silentlabs/.cargo/wpbe_env.toml. Production needs distinct
+  # per-deployment signing keys — do NOT copy these forward to prod overlays.
+  wpbe:
+    profiles: ["app"]
+    build:
+      context: ../../fixtures/wpbe-silentlabs
+      secrets:
+        - kellnr_token
+    container_name: wpbe
+    networks: [federation-net]
+    ports: ["6090:8090"]
+    environment:
+      PORT: "8090"
+      LISTEN: 0.0.0.0:8090
+      RUST_LOG: info
+      API_KEY: wpbe1
+      WPBE_PRIVATE_KEY: '{ "type": "eddsa", "key": "f51def59bb8aafaeda254b8a0e40574cdcc86b506b99b4c4a6a7ab80244e9999" }'
+      NETWORK_NODES: '[{"endpoint":"wss://silent-network-finternet.sandbox.silencelaboratories.com/operator1","attestation":"none"},{"endpoint":"wss://silent-network-finternet.sandbox.silencelaboratories.com/operator2","attestation":"none"},{"endpoint":"wss://silent-network-finternet.sandbox.silencelaboratories.com/operator3","attestation":"none"}]'
+      SL_NETWORK_CONN_RETRY_NUM: "5"
+    restart: unless-stopped
+
+  # ── finternet-app (the SINGLE shared app for the whole federation) ──────
+  # One app, many units instances (locked tech decision): the app lives in
+  # the registry stack alongside shared infra, not per-instance. It SHARES
+  # postgres-registry (no separate app DB). app-server (modules/proxy) does
+  # registry-driven, account-derived instance resolution; app-ui is the
+  # Next.js UI. Federation wiring is in ./app-overrides.yaml.
+  app-server:
+    profiles: ["app"]
+    build:
+      context: ../../fixtures/finternet-app
+      dockerfile: manifests/docker/Dockerfile
+    container_name: app-server
+    ports: ["6000:6000"]
+    volumes:
+      - ./app-overrides.yaml:/app/config/overrides.yaml:ro
+    depends_on:
+      postgres-registry: { condition: service_healthy }
+      registry: { condition: service_healthy }
+      wpbe: { condition: service_started }
+    networks: [federation-net]
+    restart: unless-stopped
+    healthcheck:
+      # Image-agnostic TCP check (node is always present; routes/wget are not).
+      test: ["CMD", "node", "-e", "require('net').connect(6000,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  app-ui:
+    profiles: ["app"]
+    build:
+      context: ../../fixtures/finternet-app
+      dockerfile: manifests/docker/Dockerfile
+    container_name: app-ui
+    command: ["pnpm", "--filter", "@finternet/app", "start"]
+    ports: ["3002:3002"]
+    volumes:
+      - ./app-overrides.yaml:/app/config/overrides.yaml:ro
+    depends_on:
+      app-server: { condition: service_healthy }
+    networks: [federation-net]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('net').connect(3002,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+networks:
+  federation-net:
+    name: federation-net
+    external: true
+
+secrets:
+  # Kellnr API token for fetching Silence Labs private crates during the wpbe
+  # build (consumed via Dockerfile `--mount=type=secret,id=kellnr_token`).
+  # Sourced directly from the in-repo file — committed as a shared dev token,
+  # rotated by overwriting wpbe-silentlabs/token and rebuilding.
+  kellnr_token:
+    file: ../../fixtures/wpbe-silentlabs/token

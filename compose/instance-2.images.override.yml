@@ -1,0 +1,22 @@
+# Image-only override for instance-2 (same images as instance-1; the per-
+# instance namespace is set via env vars in the base file, not the image).
+#   -f compose/instance-2/docker-compose.yml -f compose/instance-2.images.override.yml
+# Requires Docker Compose v2.20+ (the !reset tag).
+services:
+  units-api-2:
+    build: !reset null
+    image: ${UNITS_API_IMAGE:-ghcr.io/finternet-io/units/api:latest}
+    environment:
+      REGISTRAR_PUBKEY: ${REGISTRAR_PUBKEY:?set REGISTRAR_PUBKEY in .env}
+    # newer minio:latest dropped curl; don't block units-api on minio health.
+    depends_on:
+      minio-2:
+        condition: service_started
+  token-engine-2:
+    build: !reset null
+    image: ${TOKEN_ENGINE_IMAGE:-ghcr.io/finternet-io/units-token-runtime/token-engine:latest}
+  workflows-2:
+    build: !reset null
+    image: ${WORKFLOWS_IMAGE:-ghcr.io/finternet-io/units-workflows:latest}
+    environment:
+      REGISTRAR_PUBKEY: ${REGISTRAR_PUBKEY:?set REGISTRAR_PUBKEY in .env}
